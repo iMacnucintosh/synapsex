@@ -1,7 +1,5 @@
 use crate::commands::{set_dpi, set_dpi_stages, set_scroll_smart_reel};
-use crate::lighting::{
-    set_brightness, set_zone_effect, LightingEffect, LightingZone, Rgb, VARSTORE,
-};
+use crate::lighting::{set_brightness, LightingEffect, LightingZone, Rgb, VARSTORE};
 use crate::report::RazerReport;
 
 pub const FIRST_SLOT: u8 = 1;
@@ -191,6 +189,86 @@ pub fn basilisk_v4_pro_buttons() -> &'static [ButtonControl] {
     BUTTONS
 }
 
+/// Basilisk V4 HyperSpeed onboard buttons — inventory `02/84`:
+/// `01 02 03 04 05 34 35 0E 39 80 09 0A` (12 controls). Physical positions of
+/// 0x0E / 0x39 / 0x80 were press-checked by OpenSnek on the receiver.
+pub fn basilisk_v4_hyperspeed_buttons() -> &'static [ButtonControl] {
+    const BUTTONS: &[ButtonControl] = &[
+        ButtonControl {
+            name: "Left Click",
+            table_id: 0x01,
+            factory: mouse_block(1),
+        },
+        ButtonControl {
+            name: "Right Click",
+            table_id: 0x02,
+            factory: mouse_block(2),
+        },
+        ButtonControl {
+            name: "Scroll Click",
+            table_id: 0x03,
+            factory: mouse_block(3),
+        },
+        ButtonControl {
+            name: "Scroll Up",
+            table_id: 0x09,
+            factory: mouse_block(9),
+        },
+        ButtonControl {
+            name: "Scroll Down",
+            table_id: 0x0A,
+            factory: mouse_block(10),
+        },
+        ButtonControl {
+            name: "Scroll Left",
+            table_id: 0x34,
+            factory: [0x0E, 0x01, 0x68, 0x00, 0x14, 0, 0],
+        },
+        ButtonControl {
+            name: "Scroll Right",
+            table_id: 0x35,
+            factory: [0x0E, 0x01, 0x69, 0x00, 0x14, 0, 0],
+        },
+        // Larger thumb paddle — factory HyperShift clutch.
+        ButtonControl {
+            name: "Thumb Paddle",
+            table_id: 0x39,
+            factory: [0x0C, 0x01, 0x39, 0, 0, 0, 0],
+        },
+        // Frontmost small thumb button — Synapse "AI Prompt Master" (host-side, blank onboard).
+        ButtonControl {
+            name: "Side Front",
+            table_id: 0x80,
+            factory: DISABLED,
+        },
+        ButtonControl {
+            name: "Side Middle",
+            table_id: 0x05,
+            factory: mouse_block(5),
+        },
+        ButtonControl {
+            name: "Side Back",
+            table_id: 0x04,
+            factory: mouse_block(4),
+        },
+        // Small button on the underside — factory profile cycle.
+        ButtonControl {
+            name: "Underside",
+            table_id: 0x0E,
+            factory: [0x07, 0x01, 0x04, 0, 0, 0, 0],
+        },
+    ];
+    BUTTONS
+}
+
+/// Button table for a given USB product id (falls back to the V4 Pro table).
+pub fn buttons_for(pid: u16) -> &'static [ButtonControl] {
+    match crate::devices::info(pid).map(|i| i.model) {
+        Some(crate::devices::Model::BasiliskV4HyperSpeed) => basilisk_v4_hyperspeed_buttons(),
+        _ => basilisk_v4_pro_buttons(),
+    }
+}
+
 /// Keyboard function block: type 0x02, `[02, 02, modifiers, hid_usage, 0, 0, 0]`.
 pub const fn keyboard_block(modifiers: u8, hid_usage: u8) -> [u8; 7] {
     [0x02, 0x02, modifiers, hid_usage, 0, 0, 0]
@@ -224,8 +302,42 @@ pub fn f_key_label(f_number: u8) -> String {
     }
 }
 
+/// True when labels should follow the Swiss German layout (`SYNAPSEX_LAYOUT=ch`).
+pub fn swiss_labels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SYNAPSEX_LAYOUT")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "ch" | "de-ch" | "ch-de" | "swiss"))
+            .unwrap_or(false)
+    })
+}
+
+/// Key label on a Swiss German (QWERTZ) keyboard, where it differs from US.
+fn swiss_key_name(usage: u8) -> Option<&'static str> {
+    Some(match usage {
+        0x1c => "Z",
+        0x1d => "Y",
+        0x2d => "'",
+        0x2e => "^",
+        0x2f => "Ü",
+        0x30 => "¨",
+        0x31 | 0x32 => "$",
+        0x33 => "Ö",
+        0x34 => "Ä",
+        0x35 => "§",
+        0x38 => "-",
+        0x64 => "<",
+        _ => return None,
+    })
+}
+
 /// USB HID keyboard usage → label (usage page 0x07).
 pub fn hid_key_name(usage: u8) -> String {
+    if swiss_labels() {
+        if let Some(name) = swiss_key_name(usage) {
+            return name.into();
+        }
+    }
     match usage {
         0x04..=0x1d => {
             let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -245,6 +357,7 @@ pub fn hid_key_name(usage: u8) -> String {
         0x2f => "[".into(),
         0x30 => "]".into(),
         0x31 => "\\".into(),
+        0x32 => "ISO #".into(),
         0x33 => ";".into(),
         0x34 => "'".into(),
         0x35 => "`".into(),
@@ -276,6 +389,8 @@ pub fn hid_key_name(usage: u8) -> String {
         0x59..=0x61 => format!("KP_{}", usage - 0x58), // KP_1..KP_9
         0x62 => "KP_0".into(),
         0x63 => "KP_.".into(),
+        0x64 => "ISO <".into(),
+        0x65 => "Menu".into(),
         other => format!("Key 0x{other:02X}"),
     }
 }
@@ -313,6 +428,18 @@ pub fn modifier_prefix(modifiers: u8) -> String {
     if modifiers & 0x08 != 0 {
         s.push_str("Super+");
     }
+    if modifiers & 0x10 != 0 {
+        s.push_str("RCtrl+");
+    }
+    if modifiers & 0x20 != 0 {
+        s.push_str("RShift+");
+    }
+    if modifiers & 0x40 != 0 {
+        s.push_str("AltGr+");
+    }
+    if modifiers & 0x80 != 0 {
+        s.push_str("RSuper+");
+    }
     s
 }
 
@@ -331,6 +458,7 @@ pub fn describe_block(block: &[u8; 7]) -> String {
                 0x02 => "Shift".into(),
                 0x04 => "Alt".into(),
                 0x08 => "Super".into(),
+                0x40 => "AltGr".into(),
                 _ => format!("Modifiers 0x{modifiers:02X}"),
             };
         }
@@ -401,7 +529,15 @@ pub fn blocks_equivalent(a: &[u8; 7], b: &[u8; 7]) -> bool {
 }
 
 const fn consumer_block(usage: u16) -> [u8; 7] {
-    [0x0A, 0x02, (usage >> 8) as u8, (usage & 0xff) as u8, 0, 0, 0]
+    [
+        0x0A,
+        0x02,
+        (usage >> 8) as u8,
+        (usage & 0xff) as u8,
+        0,
+        0,
+        0,
+    ]
 }
 
 /// One item in a remap submenu (Serpentine-style categories).
@@ -421,16 +557,46 @@ pub struct RemapCategory {
 /// Top-row digit keys 1–9, 0 — same blocks Synapse/Serpentine write (`02 02 00 1e…`).
 pub fn remap_digits() -> &'static [RemapItem] {
     const ITEMS: &[RemapItem] = &[
-        RemapItem { label: "1", block: keyboard_block(0, 0x1e) },
-        RemapItem { label: "2", block: keyboard_block(0, 0x1f) },
-        RemapItem { label: "3", block: keyboard_block(0, 0x20) },
-        RemapItem { label: "4", block: keyboard_block(0, 0x21) },
-        RemapItem { label: "5", block: keyboard_block(0, 0x22) },
-        RemapItem { label: "6", block: keyboard_block(0, 0x23) },
-        RemapItem { label: "7", block: keyboard_block(0, 0x24) },
-        RemapItem { label: "8", block: keyboard_block(0, 0x25) },
-        RemapItem { label: "9", block: keyboard_block(0, 0x26) },
-        RemapItem { label: "0", block: keyboard_block(0, 0x27) },
+        RemapItem {
+            label: "1",
+            block: keyboard_block(0, 0x1e),
+        },
+        RemapItem {
+            label: "2",
+            block: keyboard_block(0, 0x1f),
+        },
+        RemapItem {
+            label: "3",
+            block: keyboard_block(0, 0x20),
+        },
+        RemapItem {
+            label: "4",
+            block: keyboard_block(0, 0x21),
+        },
+        RemapItem {
+            label: "5",
+            block: keyboard_block(0, 0x22),
+        },
+        RemapItem {
+            label: "6",
+            block: keyboard_block(0, 0x23),
+        },
+        RemapItem {
+            label: "7",
+            block: keyboard_block(0, 0x24),
+        },
+        RemapItem {
+            label: "8",
+            block: keyboard_block(0, 0x25),
+        },
+        RemapItem {
+            label: "9",
+            block: keyboard_block(0, 0x26),
+        },
+        RemapItem {
+            label: "0",
+            block: keyboard_block(0, 0x27),
+        },
     ];
     ITEMS
 }
@@ -438,16 +604,46 @@ pub fn remap_digits() -> &'static [RemapItem] {
 /// Numpad keys KP_1…KP_9, KP_0 (HID 0x59–0x62).
 pub fn remap_keypad() -> &'static [RemapItem] {
     const ITEMS: &[RemapItem] = &[
-        RemapItem { label: "KP_1", block: keyboard_block(0, 0x59) },
-        RemapItem { label: "KP_2", block: keyboard_block(0, 0x5a) },
-        RemapItem { label: "KP_3", block: keyboard_block(0, 0x5b) },
-        RemapItem { label: "KP_4", block: keyboard_block(0, 0x5c) },
-        RemapItem { label: "KP_5", block: keyboard_block(0, 0x5d) },
-        RemapItem { label: "KP_6", block: keyboard_block(0, 0x5e) },
-        RemapItem { label: "KP_7", block: keyboard_block(0, 0x5f) },
-        RemapItem { label: "KP_8", block: keyboard_block(0, 0x60) },
-        RemapItem { label: "KP_9", block: keyboard_block(0, 0x61) },
-        RemapItem { label: "KP_0", block: keyboard_block(0, 0x62) },
+        RemapItem {
+            label: "KP_1",
+            block: keyboard_block(0, 0x59),
+        },
+        RemapItem {
+            label: "KP_2",
+            block: keyboard_block(0, 0x5a),
+        },
+        RemapItem {
+            label: "KP_3",
+            block: keyboard_block(0, 0x5b),
+        },
+        RemapItem {
+            label: "KP_4",
+            block: keyboard_block(0, 0x5c),
+        },
+        RemapItem {
+            label: "KP_5",
+            block: keyboard_block(0, 0x5d),
+        },
+        RemapItem {
+            label: "KP_6",
+            block: keyboard_block(0, 0x5e),
+        },
+        RemapItem {
+            label: "KP_7",
+            block: keyboard_block(0, 0x5f),
+        },
+        RemapItem {
+            label: "KP_8",
+            block: keyboard_block(0, 0x60),
+        },
+        RemapItem {
+            label: "KP_9",
+            block: keyboard_block(0, 0x61),
+        },
+        RemapItem {
+            label: "KP_0",
+            block: keyboard_block(0, 0x62),
+        },
     ];
     ITEMS
 }
@@ -456,18 +652,54 @@ pub fn remap_keypad() -> &'static [RemapItem] {
 /// F13+ labels include the Linux/Hypr keysym (`XF86…`) so compositor binds match.
 pub fn remap_f_keys() -> &'static [RemapItem] {
     const ITEMS: &[RemapItem] = &[
-        RemapItem { label: "F1", block: keyboard_block(0, 0x3a) },
-        RemapItem { label: "F2", block: keyboard_block(0, 0x3b) },
-        RemapItem { label: "F3", block: keyboard_block(0, 0x3c) },
-        RemapItem { label: "F4", block: keyboard_block(0, 0x3d) },
-        RemapItem { label: "F5", block: keyboard_block(0, 0x3e) },
-        RemapItem { label: "F6", block: keyboard_block(0, 0x3f) },
-        RemapItem { label: "F7", block: keyboard_block(0, 0x40) },
-        RemapItem { label: "F8", block: keyboard_block(0, 0x41) },
-        RemapItem { label: "F9", block: keyboard_block(0, 0x42) },
-        RemapItem { label: "F10", block: keyboard_block(0, 0x43) },
-        RemapItem { label: "F11", block: keyboard_block(0, 0x44) },
-        RemapItem { label: "F12", block: keyboard_block(0, 0x45) },
+        RemapItem {
+            label: "F1",
+            block: keyboard_block(0, 0x3a),
+        },
+        RemapItem {
+            label: "F2",
+            block: keyboard_block(0, 0x3b),
+        },
+        RemapItem {
+            label: "F3",
+            block: keyboard_block(0, 0x3c),
+        },
+        RemapItem {
+            label: "F4",
+            block: keyboard_block(0, 0x3d),
+        },
+        RemapItem {
+            label: "F5",
+            block: keyboard_block(0, 0x3e),
+        },
+        RemapItem {
+            label: "F6",
+            block: keyboard_block(0, 0x3f),
+        },
+        RemapItem {
+            label: "F7",
+            block: keyboard_block(0, 0x40),
+        },
+        RemapItem {
+            label: "F8",
+            block: keyboard_block(0, 0x41),
+        },
+        RemapItem {
+            label: "F9",
+            block: keyboard_block(0, 0x42),
+        },
+        RemapItem {
+            label: "F10",
+            block: keyboard_block(0, 0x43),
+        },
+        RemapItem {
+            label: "F11",
+            block: keyboard_block(0, 0x44),
+        },
+        RemapItem {
+            label: "F12",
+            block: keyboard_block(0, 0x45),
+        },
         RemapItem {
             label: "F13 · XF86Tools",
             block: keyboard_block(0, 0x68),
@@ -492,7 +724,10 @@ pub fn remap_f_keys() -> &'static [RemapItem] {
             label: "F18 · XF86Launch9",
             block: keyboard_block(0, 0x6d),
         },
-        RemapItem { label: "F19", block: keyboard_block(0, 0x6e) },
+        RemapItem {
+            label: "F19",
+            block: keyboard_block(0, 0x6e),
+        },
         RemapItem {
             label: "F20 · XF86AudioMicMute",
             block: keyboard_block(0, 0x6f),
@@ -509,7 +744,10 @@ pub fn remap_f_keys() -> &'static [RemapItem] {
             label: "F23 · XF86TouchpadOff",
             block: keyboard_block(0, 0x72),
         },
-        RemapItem { label: "F24", block: keyboard_block(0, 0x73) },
+        RemapItem {
+            label: "F24",
+            block: keyboard_block(0, 0x73),
+        },
     ];
     ITEMS
 }
@@ -517,14 +755,38 @@ pub fn remap_f_keys() -> &'static [RemapItem] {
 /// Remap menu categories (mirrors Serpentine: Keyboard / Mouse / Sensitivity / Multimedia / …).
 pub fn remap_categories() -> &'static [RemapCategory] {
     const MOUSE: &[RemapItem] = &[
-        RemapItem { label: "Left Click", block: mouse_block(1) },
-        RemapItem { label: "Right Click", block: mouse_block(2) },
-        RemapItem { label: "Middle Click", block: mouse_block(3) },
-        RemapItem { label: "Back", block: mouse_block(4) },
-        RemapItem { label: "Forward", block: mouse_block(5) },
-        RemapItem { label: "Double Click", block: [0x0B, 0x01, 0x01, 0, 0, 0, 0] },
-        RemapItem { label: "Scroll Up", block: mouse_block(9) },
-        RemapItem { label: "Scroll Down", block: mouse_block(10) },
+        RemapItem {
+            label: "Left Click",
+            block: mouse_block(1),
+        },
+        RemapItem {
+            label: "Right Click",
+            block: mouse_block(2),
+        },
+        RemapItem {
+            label: "Middle Click",
+            block: mouse_block(3),
+        },
+        RemapItem {
+            label: "Back",
+            block: mouse_block(4),
+        },
+        RemapItem {
+            label: "Forward",
+            block: mouse_block(5),
+        },
+        RemapItem {
+            label: "Double Click",
+            block: [0x0B, 0x01, 0x01, 0, 0, 0, 0],
+        },
+        RemapItem {
+            label: "Scroll Up",
+            block: mouse_block(9),
+        },
+        RemapItem {
+            label: "Scroll Down",
+            block: mouse_block(10),
+        },
         RemapItem {
             label: "Scroll Left",
             block: [0x0E, 0x01, 0x68, 0x00, 0x14, 0, 0],
@@ -583,22 +845,70 @@ pub fn remap_categories() -> &'static [RemapCategory] {
         },
     ];
     const NAVIGATION: &[RemapItem] = &[
-        RemapItem { label: "Esc", block: keyboard_block(0, 0x29) },
-        RemapItem { label: "Tab", block: keyboard_block(0, 0x2b) },
-        RemapItem { label: "Enter", block: keyboard_block(0, 0x28) },
-        RemapItem { label: "Space", block: keyboard_block(0, 0x2c) },
-        RemapItem { label: "Backspace", block: keyboard_block(0, 0x2a) },
-        RemapItem { label: "Delete", block: keyboard_block(0, 0x4c) },
-        RemapItem { label: "Home", block: keyboard_block(0, 0x4a) },
-        RemapItem { label: "End", block: keyboard_block(0, 0x4d) },
-        RemapItem { label: "PageUp", block: keyboard_block(0, 0x4b) },
-        RemapItem { label: "PageDown", block: keyboard_block(0, 0x4e) },
-        RemapItem { label: "Up", block: keyboard_block(0, 0x52) },
-        RemapItem { label: "Down", block: keyboard_block(0, 0x51) },
-        RemapItem { label: "Left", block: keyboard_block(0, 0x50) },
-        RemapItem { label: "Right", block: keyboard_block(0, 0x4f) },
-        RemapItem { label: "Alt+Tab", block: keyboard_block(0x04, 0x2b) },
-        RemapItem { label: "Ctrl+Tab", block: keyboard_block(0x01, 0x2b) },
+        RemapItem {
+            label: "Esc",
+            block: keyboard_block(0, 0x29),
+        },
+        RemapItem {
+            label: "Tab",
+            block: keyboard_block(0, 0x2b),
+        },
+        RemapItem {
+            label: "Enter",
+            block: keyboard_block(0, 0x28),
+        },
+        RemapItem {
+            label: "Space",
+            block: keyboard_block(0, 0x2c),
+        },
+        RemapItem {
+            label: "Backspace",
+            block: keyboard_block(0, 0x2a),
+        },
+        RemapItem {
+            label: "Delete",
+            block: keyboard_block(0, 0x4c),
+        },
+        RemapItem {
+            label: "Home",
+            block: keyboard_block(0, 0x4a),
+        },
+        RemapItem {
+            label: "End",
+            block: keyboard_block(0, 0x4d),
+        },
+        RemapItem {
+            label: "PageUp",
+            block: keyboard_block(0, 0x4b),
+        },
+        RemapItem {
+            label: "PageDown",
+            block: keyboard_block(0, 0x4e),
+        },
+        RemapItem {
+            label: "Up",
+            block: keyboard_block(0, 0x52),
+        },
+        RemapItem {
+            label: "Down",
+            block: keyboard_block(0, 0x51),
+        },
+        RemapItem {
+            label: "Left",
+            block: keyboard_block(0, 0x50),
+        },
+        RemapItem {
+            label: "Right",
+            block: keyboard_block(0, 0x4f),
+        },
+        RemapItem {
+            label: "Alt+Tab",
+            block: keyboard_block(0x04, 0x2b),
+        },
+        RemapItem {
+            label: "Ctrl+Tab",
+            block: keyboard_block(0x01, 0x2b),
+        },
     ];
     const PROFILE: &[RemapItem] = &[
         RemapItem {
@@ -620,24 +930,78 @@ pub fn remap_categories() -> &'static [RemapCategory] {
         },
     ];
     const SHORTCUTS: &[RemapItem] = &[
-        RemapItem { label: "Super+F1", block: keyboard_block(0x08, 0x3a) },
-        RemapItem { label: "Super+F2", block: keyboard_block(0x08, 0x3b) },
-        RemapItem { label: "Super+F3", block: keyboard_block(0x08, 0x3c) },
-        RemapItem { label: "Super+F4", block: keyboard_block(0x08, 0x3d) },
-        RemapItem { label: "Super+F5", block: keyboard_block(0x08, 0x3e) },
-        RemapItem { label: "Super+F6", block: keyboard_block(0x08, 0x3f) },
-        RemapItem { label: "Super+F7", block: keyboard_block(0x08, 0x40) },
-        RemapItem { label: "Super+F8", block: keyboard_block(0x08, 0x41) },
-        RemapItem { label: "Super+F9", block: keyboard_block(0x08, 0x42) },
-        RemapItem { label: "Super+F10", block: keyboard_block(0x08, 0x43) },
-        RemapItem { label: "Super+F11", block: keyboard_block(0x08, 0x44) },
-        RemapItem { label: "Super+F12", block: keyboard_block(0x08, 0x45) },
-        RemapItem { label: "Ctrl+C", block: keyboard_block(0x01, 0x06) },
-        RemapItem { label: "Ctrl+V", block: keyboard_block(0x01, 0x19) },
-        RemapItem { label: "Ctrl+X", block: keyboard_block(0x01, 0x1b) },
-        RemapItem { label: "Ctrl+Z", block: keyboard_block(0x01, 0x1d) },
-        RemapItem { label: "Ctrl+A", block: keyboard_block(0x01, 0x04) },
-        RemapItem { label: "Ctrl+S", block: keyboard_block(0x01, 0x16) },
+        RemapItem {
+            label: "Super+F1",
+            block: keyboard_block(0x08, 0x3a),
+        },
+        RemapItem {
+            label: "Super+F2",
+            block: keyboard_block(0x08, 0x3b),
+        },
+        RemapItem {
+            label: "Super+F3",
+            block: keyboard_block(0x08, 0x3c),
+        },
+        RemapItem {
+            label: "Super+F4",
+            block: keyboard_block(0x08, 0x3d),
+        },
+        RemapItem {
+            label: "Super+F5",
+            block: keyboard_block(0x08, 0x3e),
+        },
+        RemapItem {
+            label: "Super+F6",
+            block: keyboard_block(0x08, 0x3f),
+        },
+        RemapItem {
+            label: "Super+F7",
+            block: keyboard_block(0x08, 0x40),
+        },
+        RemapItem {
+            label: "Super+F8",
+            block: keyboard_block(0x08, 0x41),
+        },
+        RemapItem {
+            label: "Super+F9",
+            block: keyboard_block(0x08, 0x42),
+        },
+        RemapItem {
+            label: "Super+F10",
+            block: keyboard_block(0x08, 0x43),
+        },
+        RemapItem {
+            label: "Super+F11",
+            block: keyboard_block(0x08, 0x44),
+        },
+        RemapItem {
+            label: "Super+F12",
+            block: keyboard_block(0x08, 0x45),
+        },
+        RemapItem {
+            label: "Ctrl+C",
+            block: keyboard_block(0x01, 0x06),
+        },
+        RemapItem {
+            label: "Ctrl+V",
+            block: keyboard_block(0x01, 0x19),
+        },
+        RemapItem {
+            label: "Ctrl+X",
+            block: keyboard_block(0x01, 0x1b),
+        },
+        RemapItem {
+            label: "Ctrl+Z",
+            block: keyboard_block(0x01, 0x1d),
+        },
+        RemapItem {
+            label: "Ctrl+A",
+            block: keyboard_block(0x01, 0x04),
+        },
+        RemapItem {
+            label: "Ctrl+S",
+            block: keyboard_block(0x01, 0x16),
+        },
     ];
     const CATS: &[RemapCategory] = &[
         RemapCategory {
@@ -691,23 +1055,39 @@ pub fn remap_presets() -> Vec<(&'static str, [u8; 7])> {
 
 /// Factory settings for a freshly created / reset slot (V4 Pro USB).
 pub fn factory_settings_reports() -> Vec<RazerReport> {
+    factory_settings_reports_for(crate::devices::PID_V4_PRO_WIRED)
+}
+
+/// Factory settings for a freshly created / reset slot on `pid`.
+pub fn factory_settings_reports_for(pid: u16) -> Vec<RazerReport> {
+    let info = crate::devices::info(pid);
     let stages = [400u16, 800, 1600, 3200, 6400];
     let mut reports = vec![
         set_dpi_stages(&stages, 2, true), // stage 3 = 1600
         set_dpi(1600, 1600),
     ];
     let spectrum = Rgb::new(0xff, 0x00, 0x00);
-    for zone in [
+    let zones: &[LightingZone] = info.map(|i| i.lighting_zones).unwrap_or(&[
         LightingZone::ScrollWheel,
         LightingZone::Logo,
         LightingZone::Underglow,
-    ] {
-        reports.push(set_zone_effect(zone, LightingEffect::Spectrum, spectrum));
-        reports.push(set_brightness(zone.as_u8(), 0x55));
+    ]);
+    for &zone in zones {
+        let leds = info
+            .map(|i| i.zone_leds(zone))
+            .unwrap_or(crate::devices::ZoneLeds::same(zone.as_u8()));
+        reports.push(crate::lighting::set_led_effect(
+            leds.effect_write,
+            LightingEffect::Spectrum,
+            spectrum,
+        ));
+        reports.push(set_brightness(leds.brightness_write, 0x55));
     }
-    reports.push(set_scroll_smart_reel(false));
+    if info.is_none_or(|i| i.has_wheel_controls) {
+        reports.push(set_scroll_smart_reel(false));
+    }
     // Restore factory button map
-    for ctrl in basilisk_v4_pro_buttons() {
+    for ctrl in buttons_for(pid) {
         let mut r = RazerReport::new(0x02, 0x0c, 0x0a);
         r.arguments[0] = VARSTORE;
         r.arguments[1] = ctrl.table_id;

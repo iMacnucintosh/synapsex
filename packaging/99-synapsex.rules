@@ -1,4 +1,4 @@
-# Synapsex — allow userspace HID feature reports for Basilisk V4 Pro
+# Synapsex — allow userspace HID feature reports for Basilisk V4 Pro / V4 HyperSpeed
 # Install: sudo cp packaging/99-synapsex.rules /etc/udev/rules.d/
 #          sudo udevadm control --reload-rules && sudo udevadm trigger
 
@@ -9,3 +9,9 @@ SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00e3", MODE="06
 # Also tag the USB device for completeness
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00e2", MODE="0660", TAG+="uaccess", GROUP="plugdev"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00e3", MODE="0660", TAG+="uaccess", GROUP="plugdev"
+
+# Basilisk V4 HyperSpeed — cable (00eb) and HyperSpeed receiver (00ea)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00eb", MODE="0660", TAG+="uaccess", GROUP="plugdev"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00ea", MODE="0660", TAG+="uaccess", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00eb", MODE="0660", TAG+="uaccess", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00ea", MODE="0660", TAG+="uaccess", GROUP="plugdev"

@@ -138,7 +138,13 @@ fn nav_row(title: &str, subtitle: Option<&str>) -> adw::ActionRow {
     row
 }
 
-fn action_row(title: &str, subtitle: Option<&str>, block: [u8; 7], current: &[u8; 7], pick: &Pick) -> adw::ActionRow {
+fn action_row(
+    title: &str,
+    subtitle: Option<&str>,
+    block: [u8; 7],
+    current: &[u8; 7],
+    pick: &Pick,
+) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(title)
         .activatable(true)
@@ -161,18 +167,33 @@ fn items_page(cat: &Category, current: &[u8; 7], pick: &Pick) -> adw::Navigation
         group.set_description(Some(note));
     }
     for item in cat.items {
-        group.add(&action_row(&i18n::media_label(item.label), None, item.block, current, pick));
+        group.add(&action_row(
+            &i18n::media_label(item.label),
+            None,
+            item.block,
+            current,
+            pick,
+        ));
     }
     page.add(&group);
     toolbar_page(&cat.title, &cat.title, &page)
 }
 
-fn push_on_activate(row: &adw::ActionRow, nav: &adw::NavigationView, make: impl Fn() -> adw::NavigationPage + 'static) {
+fn push_on_activate(
+    row: &adw::ActionRow,
+    nav: &adw::NavigationView,
+    make: impl Fn() -> adw::NavigationPage + 'static,
+) {
     let nav = nav.clone();
     row.connect_activated(move |_| nav.push(&make()));
 }
 
-fn root_page(ctx: &Rc<Ctx>, nav: &adw::NavigationView, target: &Target, pick: &Pick) -> adw::NavigationPage {
+fn root_page(
+    ctx: &Rc<Ctx>,
+    nav: &adw::NavigationView,
+    target: &Target,
+    pick: &Pick,
+) -> adw::NavigationPage {
     let current = target.current;
 
     // Browse view
@@ -234,7 +255,13 @@ fn root_page(ctx: &Rc<Ctx>, nav: &adw::NavigationView, target: &Target, pick: &P
         &current,
         pick,
     ));
-    reset_group.add(&action_row(i18n::remap_disabled(), None, DISABLED, &current, pick));
+    reset_group.add(&action_row(
+        i18n::remap_disabled(),
+        None,
+        DISABLED,
+        &current,
+        pick,
+    ));
     browse.add(&reset_group);
 
     // Search results view
@@ -329,24 +356,43 @@ fn open_record_dialog(parent: &impl IsA<gtk::Widget>, on_block: impl Fn([u8; 7])
     dialog.set_extra_child(Some(&status));
 
     let done = Rc::new(std::cell::Cell::new(false));
+    // AltGr (right Alt, evdev 100) is a level-3 shift, not ALT_MASK, in GDK: track it
+    // by hand so AltGr+2 (= @ on Swiss/German layouts) records as RAlt+2.
+    let altgr = Rc::new(std::cell::Cell::new(false));
     let key_ctl = gtk::EventControllerKey::new();
     key_ctl.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
+        let altgr = altgr.clone();
+        key_ctl.connect_key_released(move |_, key, keycode, _| {
+            if keycode == 108 || key == gdk::Key::ISO_Level3_Shift {
+                altgr.set(false);
+            }
+        });
+    }
+    {
         let dialog = dialog.clone();
-        key_ctl.connect_key_pressed(move |_, key, _keycode, state| {
+        key_ctl.connect_key_pressed(move |_, key, keycode, state| {
             if done.get() {
+                return glib::Propagation::Stop;
+            }
+            if keycode == 108 || key == gdk::Key::ISO_Level3_Shift {
+                altgr.set(true);
                 return glib::Propagation::Stop;
             }
             if key == gdk::Key::Escape {
                 dialog.close();
                 return glib::Propagation::Stop;
             }
-            let Some((mods, usage)) = gdk_key_to_hid(key, state) else {
+            let Some((mut mods, usage)) = gdk_key_to_hid(key, keycode, state) else {
                 status.set_label(&format!("{} ({:?})", i18n::remap_record_waiting(), key));
                 return glib::Propagation::Stop;
             };
             if usage == 0 && mods == 0 {
                 return glib::Propagation::Stop;
+            }
+            if altgr.get() && usage != 0 {
+                // AltGr is right Alt; GDK may also report it as ALT_MASK.
+                mods = (mods & !0x04) | 0x40;
             }
             done.set(true);
             dialog.close();
@@ -359,7 +405,11 @@ fn open_record_dialog(parent: &impl IsA<gtk::Widget>, on_block: impl Fn([u8; 7])
 }
 
 /// Map a GDK key + modifiers to Razer keyboard block fields `(modifiers, hid_usage)`.
-fn gdk_key_to_hid(key: gdk::Key, state: gdk::ModifierType) -> Option<(u8, u8)> {
+/// The mouse stores *key positions* (HID usages), and the OS applies the keyboard
+/// layout afterwards. So the physical key (hardware keycode) is used first; the keysym
+/// is only a fallback. This makes Swiss/German layouts (^, ö, ä, ü, $, <, Z↔Y) and dead
+/// keys work.
+fn gdk_key_to_hid(key: gdk::Key, keycode: u32, state: gdk::ModifierType) -> Option<(u8, u8)> {
     let mut mods = 0u8;
     if state.contains(gdk::ModifierType::CONTROL_MASK) {
         mods |= 0x01;
@@ -399,13 +449,45 @@ fn gdk_key_to_hid(key: gdk::Key, state: gdk::ModifierType) -> Option<(u8, u8)> {
         return Some((alone, 0));
     }
 
-    let usage = gdk_keyval_to_usage(key)?;
+    // X11/Wayland hardware keycodes are evdev codes + 8.
+    let usage = keycode
+        .checked_sub(8)
+        .and_then(evdev_to_usage)
+        .filter(|u| !(0xe0..=0xe7).contains(u))
+        .or_else(|| gdk_keyval_to_usage(key))?;
     // Don't count the key's own modifier bit twice when recording Shift+A etc. — GDK
     // includes Shift in state for letter keys; strip shift for A–Z when shifted.
     if (0x04..=0x1d).contains(&usage) {
         mods &= !0x02;
     }
     Some((mods, usage))
+}
+
+/// Linux evdev key code → USB HID keyboard usage (layout independent).
+fn evdev_to_usage(code: u32) -> Option<u8> {
+    const TABLE: [u8; 128] = [
+        0x00, 0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, // 0-7: -, Esc, 1-6
+        0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x2b, // 8-15: 7-0, -, =, BS, Tab
+        0x14, 0x1a, 0x08, 0x15, 0x17, 0x1c, 0x18, 0x0c, // 16-23: q w e r t y u i
+        0x12, 0x13, 0x2f, 0x30, 0x28, 0xe0, 0x04, 0x16, // 24-31: o p [ ] Enter LCtrl a s
+        0x07, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x33, // 32-39: d f g h j k l ;
+        0x34, 0x35, 0xe1, 0x32, 0x1d, 0x1b, 0x06, 0x19, // 40-47: ' ` LShift ISO# z x c v
+        0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xe5, 0x55, // 48-55: b n m , . / RShift KP*
+        0xe2, 0x2c, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, // 56-63: LAlt Space Caps F1-F5
+        0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f, // 64-71: F6-F10 NumLk ScrLk KP7
+        0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59, // 72-79: KP8 KP9 KP- KP4-6 KP+ KP1
+        0x5a, 0x5b, 0x62, 0x63, 0x00, 0x00, 0x64, 0x44, // 80-87: KP2 KP3 KP0 KP. - - ISO< F11
+        0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 88-95: F12
+        0x58, 0xe4, 0x54, 0x46, 0xe6, 0x00, 0x4a, 0x52, // 96-103: KPEnter RCtrl KP/ Print RAlt - Home Up
+        0x4b, 0x50, 0x4f, 0x4d, 0x51, 0x4e, 0x49, 0x4c, // 104-111: PgUp Left Right End Down PgDn Ins Del
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, // 112-119: Pause
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xe3, 0xe7, 0x65, // 120-127: LMeta RMeta Menu
+    ];
+    match code {
+        0..=127 => Some(TABLE[code as usize]).filter(|&u| u != 0),
+        183..=194 => Some(0x68 + (code - 183) as u8), // F13-F24
+        _ => None,
+    }
 }
 
 fn gdk_keyval_to_usage(key: gdk::Key) -> Option<u8> {
