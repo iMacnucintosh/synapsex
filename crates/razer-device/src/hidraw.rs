@@ -42,6 +42,11 @@ fn hid_get_feature(len: usize) -> libc::c_ulong {
     hid_ioc(true, 0x07, len)
 }
 
+fn debug_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SYNAPSEX_DEBUG").is_some())
+}
+
 pub struct HidDevice {
     file: std::fs::File,
     pub path: PathBuf,
@@ -49,10 +54,24 @@ pub struct HidDevice {
     pub interface: u8,
     /// Some kernels want a leading report-id byte of 0.
     prepend_report_id: bool,
+    /// The firmware actually answered (status 0x02) on this interface during probing.
+    /// Interfaces that only echo status 0x00 accept the report but nothing processes it.
+    pub answered: bool,
 }
 
 impl HidDevice {
     pub fn open(path: &Path, pid: u16, interface: u8) -> Result<Self, HidError> {
+        Self::open_with_retries(path, pid, interface, 4)
+    }
+
+    /// `retries`: extra probe attempts while the firmware reports 0x00/0x01.
+    /// Use 0 for a quick scan across interfaces that never answer.
+    pub fn open_with_retries(
+        path: &Path,
+        pid: u16,
+        interface: u8,
+        retries: usize,
+    ) -> Result<Self, HidError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut dev = Self {
             file,
@@ -60,25 +79,48 @@ impl HidDevice {
             pid,
             interface,
             prepend_report_id: false,
+            answered: false,
         };
-        // Probe which framing works
-        if Self::probe(&mut dev, false).is_ok() {
+        // Probe which framing works; prefer a framing where the firmware really answers.
+        let plain = Self::probe(&mut dev, false, retries);
+        if matches!(plain, Ok(0x02)) {
+            dev.answered = true;
             return Ok(dev);
         }
+        let with_rid = Self::probe(&mut dev, true, retries);
+        if matches!(with_rid, Ok(0x02)) {
+            dev.prepend_report_id = true;
+            dev.answered = true;
+            return Ok(dev);
+        }
+        if plain.is_ok() {
+            return Ok(dev);
+        }
+        with_rid?;
         dev.prepend_report_id = true;
-        Self::probe(&mut dev, true)?;
         Ok(dev)
     }
 
-    fn probe(dev: &mut Self, with_rid: bool) -> Result<(), HidError> {
+    /// Returns the status byte of a firmware-version request. Wireless receivers may
+    /// need a few tries before the mouse answers, so 0x00/0x01 are retried briefly.
+    fn probe(dev: &mut Self, with_rid: bool, retries: usize) -> Result<u8, HidError> {
         let saved = dev.prepend_report_id;
         dev.prepend_report_id = with_rid;
         let mut req = RazerReport::new(0x00, 0x81, 0x02);
         req.transaction_id = devices::transaction_id(dev.pid, 0x00);
-        let result = dev.transact_raw(&req);
+        let mut result = dev.transact_raw(&req);
+        for _ in 0..retries {
+            match &result {
+                Ok(resp) if matches!(resp.status, 0x00 | 0x01) => {
+                    thread::sleep(Duration::from_millis(60));
+                    result = dev.transact_raw(&req);
+                }
+                _ => break,
+            }
+        }
         dev.prepend_report_id = saved;
         match result {
-            Ok(resp) if matches!(resp.status, 0x00 | 0x01 | 0x02) => Ok(()),
+            Ok(resp) if matches!(resp.status, 0x00 | 0x01 | 0x02) => Ok(resp.status),
             Ok(_) => Err(HidError::Protocol(ProtocolError::Failure)),
             Err(e) => Err(e),
         }
@@ -143,7 +185,27 @@ impl HidDevice {
         self.strip_buf(&get_buf)
     }
 
-    pub fn send(&self, mut report: RazerReport) -> Result<RazerReport, HidError> {
+    pub fn send(&self, report: RazerReport) -> Result<RazerReport, HidError> {
+        if !debug_enabled() {
+            return self.send_inner(report);
+        }
+        let (class, id) = (report.command_class, report.command_id);
+        let start = std::time::Instant::now();
+        let result = self.send_inner(report);
+        let status = match &result {
+            Ok(r) => format!("0x{:02x}", r.status),
+            Err(e) => format!("err {e}"),
+        };
+        eprintln!(
+            "synapsex: {:02x}/{:02x} {:>5} ms  {status}",
+            class,
+            id,
+            start.elapsed().as_millis()
+        );
+        result
+    }
+
+    fn send_inner(&self, mut report: RazerReport) -> Result<RazerReport, HidError> {
         if report.transaction_id == 0 {
             report.transaction_id = devices::transaction_id(self.pid, report.command_class);
         }
@@ -152,7 +214,9 @@ impl HidDevice {
             let resp = self.transact_raw(&report)?;
             match resp.status {
                 0x02 => return Ok(resp),
-                0x01 => {
+                // 0x01 = busy; 0x00 = not processed yet (HyperSpeed receivers forward
+                // the request over the air and often need a moment longer).
+                0x00 | 0x01 => {
                     thread::sleep(Duration::from_millis(40));
                     last = Some(resp);
                     continue;
@@ -164,11 +228,10 @@ impl HidDevice {
             }
         }
         if let Some(resp) = last {
-            Err(HidError::Protocol(ProtocolError::Busy))
-                .or_else(|_| {
-                    let _ = resp;
-                    Err(HidError::StillBusy)
-                })
+            Err(HidError::Protocol(ProtocolError::Busy)).or_else(|_| {
+                let _ = resp;
+                Err(HidError::StillBusy)
+            })
         } else {
             Err(HidError::StillBusy)
         }

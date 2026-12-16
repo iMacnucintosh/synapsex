@@ -119,7 +119,8 @@ impl ButtonsPage {
         row.add_suffix(&current);
         row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
 
-        let factory = onboard::basilisk_v4_pro_buttons()
+        let pid = ctx.state.borrow().as_ref().map(|st| st.pid).unwrap_or(0);
+        let factory = onboard::buttons_for(pid)
             .iter()
             .find(|c| c.table_id == b.table_id)
             .map(|c| c.factory)

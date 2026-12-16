@@ -1,6 +1,6 @@
 //! DPI, DPI stages and polling rate.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -11,9 +11,15 @@ use synapsex_i18n as i18n;
 use super::{apply_button, string_combo};
 use crate::ctx::Ctx;
 
-const POLL_RATES: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
+const DEFAULT_POLL_RATES: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 const DPI_MIN: f64 = 100.0;
 const DPI_MAX: f64 = 50_000.0;
+
+fn poll_model(rates: &[u32]) -> gtk::StringList {
+    let labels: Vec<String> = rates.iter().map(|hz| format!("{hz} Hz")).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    gtk::StringList::new(&labels)
+}
 const DPI_STEP: f64 = 50.0;
 
 struct StageRow {
@@ -29,6 +35,10 @@ pub struct PerformancePage {
     add_stage: gtk::Button,
     remove_stage: gtk::Button,
     poll: adw::ComboRow,
+    /// Rates offered by the connected device, in combo order.
+    poll_rates: RefCell<Vec<u32>>,
+    /// Sensor ceiling of the connected device.
+    dpi_max: Cell<f64>,
 }
 
 impl PerformancePage {
@@ -72,7 +82,10 @@ impl PerformancePage {
             .title(i18n::section_poll())
             .header_suffix(&poll_apply)
             .build();
-        let labels: Vec<String> = POLL_RATES.iter().map(|hz| format!("{hz} Hz")).collect();
+        let labels: Vec<String> = DEFAULT_POLL_RATES
+            .iter()
+            .map(|hz| format!("{hz} Hz"))
+            .collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
         let poll = string_combo(i18n::section_poll(), &labels);
         poll_group.add(&poll);
@@ -86,6 +99,8 @@ impl PerformancePage {
             add_stage,
             remove_stage,
             poll,
+            poll_rates: RefCell::new(DEFAULT_POLL_RATES.to_vec()),
+            dpi_max: Cell::new(DPI_MAX),
         });
 
         dpi_apply.connect_clicked({
@@ -93,9 +108,7 @@ impl PerformancePage {
             let page = Rc::clone(&page);
             move |_| {
                 let dpi = page.dpi.value() as u16;
-                ctx.write_and_refresh(i18n::toast_dpi_written(), move |s| {
-                    Ok(s.set_dpi(dpi, dpi)?)
-                });
+                ctx.write_and_refresh(i18n::toast_dpi_written(), move |s| Ok(s.set_dpi(dpi, dpi)?));
             }
         });
 
@@ -126,7 +139,9 @@ impl PerformancePage {
             let ctx = Rc::clone(ctx);
             let page = Rc::clone(&page);
             move |_| {
-                let hz = POLL_RATES
+                let hz = page
+                    .poll_rates
+                    .borrow()
                     .get(page.poll.selected() as usize)
                     .copied()
                     .unwrap_or(1000);
@@ -182,7 +197,7 @@ impl PerformancePage {
             .map(|r| (r.spin.value() as u16).saturating_add(800).min(30_000))
             .unwrap_or(800);
         let dpi = value.unwrap_or(fallback);
-        let spin = adw::SpinRow::with_range(DPI_MIN, DPI_MAX, DPI_STEP);
+        let spin = adw::SpinRow::with_range(DPI_MIN, self.dpi_max.get(), DPI_STEP);
         spin.set_numeric(true);
         spin.set_value(f64::from(dpi));
 
@@ -231,7 +246,24 @@ impl PerformancePage {
         }
     }
 
+    /// Adapt DPI range and polling choices to the connected model.
+    fn configure_for_device(&self, pid: u16) {
+        let Some(info) = razer_protocol::devices::info(pid) else {
+            return;
+        };
+        let max = f64::from(info.max_dpi);
+        if (self.dpi_max.get() - max).abs() > f64::EPSILON {
+            self.dpi_max.set(max);
+            self.dpi.set_range(DPI_MIN, max);
+        }
+        if *self.poll_rates.borrow() != info.poll_rates {
+            *self.poll_rates.borrow_mut() = info.poll_rates.to_vec();
+            self.poll.set_model(Some(&poll_model(info.poll_rates)));
+        }
+    }
+
     pub fn apply(&self, st: &MouseState) {
+        self.configure_for_device(st.pid);
         self.show_live_dpi(st.dpi_x, st.active_dpi_stage, st.dpi_stages.len());
         {
             let mut rows = self.stages.borrow_mut();
@@ -252,7 +284,12 @@ impl PerformancePage {
                 }
             }
         }
-        if let Some(idx) = POLL_RATES.iter().position(|&r| r == st.poll_hz) {
+        let idx = self
+            .poll_rates
+            .borrow()
+            .iter()
+            .position(|&r| r == st.poll_hz);
+        if let Some(idx) = idx {
             self.poll.set_subtitle("");
             self.poll.set_selected(idx as u32);
         } else if st.poll_hz == 0 {

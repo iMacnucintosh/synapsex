@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use synapsex_i18n as i18n;
 
 #[derive(Parser)]
-#[command(name = "synapsex-cli", about = "Synapsex — probe and configure the Razer Basilisk V4 Pro")]
+#[command(
+    name = "synapsex-cli",
+    about = "Synapsex — probe and configure the Razer Basilisk V4 Pro / V4 HyperSpeed"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -90,10 +93,25 @@ enum Command {
     },
     /// Button remaps (normal + HyperShift layers from hardware)
     Buttons {
+        /// Button to change: name ("Thumb Paddle"), decimal id (57) or hex id (0x39)
         #[arg(long)]
         set: Option<String>,
+        /// Preset action (see --list), e.g. "Back", "DPI Stage Up", "Volume Up"
         #[arg(long)]
         to: Option<String>,
+        /// Keyboard key or combo instead of a preset, e.g. "ctrl+c", "super+tab", "f5"
+        #[arg(long, conflicts_with = "to")]
+        key: Option<String>,
+        /// Keyboard layout for --key: "us" (default) or "ch" (Swiss German QWERTZ).
+        /// Can also be set with SYNAPSEX_LAYOUT=ch.
+        #[arg(long, env = "SYNAPSEX_LAYOUT", default_value = "us")]
+        layout: String,
+        /// Restore the factory action of --set
+        #[arg(long, conflicts_with_all = ["to", "key"])]
+        reset: bool,
+        /// List buttons and all preset actions
+        #[arg(long)]
+        list: bool,
         /// Remap layer: 0 = normal (default), 1 = HyperShift
         #[arg(long, default_value_t = 0)]
         layer: u8,
@@ -187,11 +205,19 @@ fn main() -> Result<()> {
         }
         Command::Info | Command::Battery | Command::State => {
             let mut session = DeviceSession::open().context("open device")?;
-            let state = session.read_state().context("read state")?;
+            let state = if matches!(cli.cmd, Command::State) {
+                session.read_state()
+            } else {
+                session.read_state_summary()
+            }
+            .context("read state")?;
             match cli.cmd {
                 Command::Info => {
                     println!("{} ({})", state.name, state.connection);
-                    println!("PID 0x{:04x}  serial {}  firmware {}", state.pid, state.serial, state.firmware);
+                    println!(
+                        "PID 0x{:04x}  serial {}  firmware {}",
+                        state.pid, state.serial, state.firmware
+                    );
                     println!(
                         "Profile slot {} ({}) — slots {:?}",
                         state.active_slot, state.slot_name, state.slots
@@ -210,7 +236,11 @@ fn main() -> Result<()> {
                 _ => unreachable!(),
             }
         }
-        Command::Dpi { set, stages, active } => {
+        Command::Dpi {
+            set,
+            stages,
+            active,
+        } => {
             let mut session = DeviceSession::open()?;
             if let Some(dpi) = set {
                 session.set_dpi(dpi, dpi)?;
@@ -221,7 +251,7 @@ fn main() -> Result<()> {
                 session.set_dpi_stages(&st, act)?;
                 println!("Stages set to {st:?} active={act}");
             }
-            let state = session.read_state()?;
+            let state = session.read_state_summary()?;
             println!(
                 "DPI {}x{}  stages {:?}  active_stage={}",
                 state.dpi_x, state.dpi_y, state.dpi_stages, state.active_dpi_stage
@@ -234,7 +264,7 @@ fn main() -> Result<()> {
                 let readback = session.read_poll_hz();
                 println!("Poll set to {hz} Hz (readback {readback} Hz)");
             } else {
-                let state = session.read_state()?;
+                let state = session.read_state_summary()?;
                 println!(
                     "Poll {} Hz (supported: {:?})",
                     state.poll_hz,
@@ -268,7 +298,7 @@ fn main() -> Result<()> {
                 }
                 println!("{}", i18n::cli_lighting_applied());
             }
-            let state = session.read_state()?;
+            let state = session.read_state_summary()?;
             for zs in state.zones {
                 println!(
                     "{}: {:?} color=#{:02x}{:02x}{:02x} brightness={}%",
@@ -296,7 +326,7 @@ fn main() -> Result<()> {
             if let Some(v) = smart_dimming {
                 session.set_smart_dimming(v)?;
             }
-            let state = session.read_state()?;
+            let state = session.read_state_summary()?;
             println!(
                 "Idle {}s  low-battery threshold {}%  smart_dimming={}",
                 state.idle_seconds, state.low_battery_percent, state.smart_dimming
@@ -439,23 +469,70 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Buttons { set, to, layer } => {
+        Command::Buttons {
+            set,
+            to,
+            key,
+            layout,
+            reset,
+            list,
+            layer,
+        } => {
+            let swiss = match layout.to_ascii_lowercase().as_str() {
+                "us" | "en" => false,
+                "ch" | "de-ch" | "ch-de" | "swiss" => true,
+                other => bail!("unknown --layout {other:?} (use us or ch)"),
+            };
             let mut session = DeviceSession::open()?;
-            if let (Some(name), Some(target)) = (set, to) {
-                let ctrl = onboard::basilisk_v4_pro_buttons()
+            if list {
+                println!("Buttons (--set):");
+                for c in onboard::buttons_for(session.pid()) {
+                    println!("  0x{:02x}  {}", c.table_id, c.name);
+                }
+                println!("\nPreset actions (--to):");
+                for (name, _) in onboard::remap_presets() {
+                    println!("  {name}");
+                }
+                println!("\nKeys (--key): a-z, 0-9, f1-f24, enter, esc, tab, space, backspace,");
+                println!("  delete, insert, home, end, pageup, pagedown, up, down, left, right,");
+                println!("  print, minus, equal, comma, period, slash, ... with ctrl+ shift+ alt+ super+");
+                println!("  With --layout ch: ö ä ü ^ ¨ $ ' § < - and z/y in Swiss positions,");
+                println!("  plus altgr+ (e.g. altgr+2 = @). Names: caret, umlaut, dollar, less.");
+                return Ok(());
+            }
+            if let Some(name) = set {
+                if layer > 1 {
+                    bail!("--layer must be 0 (normal) or 1 (HyperShift)");
+                }
+                let wanted = name.trim();
+                let ctrl = onboard::buttons_for(session.pid())
                     .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&name) || c.table_id.to_string() == name)
-                    .context("unknown button")?;
-                let mut block = onboard::remap_presets()
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(&target))
-                    .map(|(_, b)| *b)
-                    .context("unknown remap target")?;
+                    .find(|c| {
+                        c.name.eq_ignore_ascii_case(wanted)
+                            || c.table_id.to_string() == wanted
+                            || format!("0x{:02x}", c.table_id).eq_ignore_ascii_case(wanted)
+                    })
+                    .with_context(|| format!("unknown button {wanted:?} (see --list)"))?;
+                let (mut block, what) = if reset {
+                    (ctrl.factory, "factory default".to_string())
+                } else if let Some(combo) = key.as_deref() {
+                    let (mods, usage) = parse_key_combo(combo, swiss)?;
+                    (onboard::keyboard_block(mods, usage), combo.to_string())
+                } else if let Some(target) = to.as_deref() {
+                    let block = onboard::remap_presets()
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(target))
+                        .map(|(_, b)| *b)
+                        .with_context(|| format!("unknown action {target:?} (see --list)"))?;
+                    (block, target.to_string())
+                } else {
+                    bail!("--set needs --to, --key or --reset");
+                };
                 if onboard::is_hypershift_block(&block) {
                     block = onboard::hypershift_block(ctrl.table_id);
                 }
                 session.set_button(ctrl.table_id, block, layer)?;
-                println!("L{layer} {} → {}", ctrl.name, target);
+                println!("L{layer} {} → {}", ctrl.name, what);
             }
             let state = session.read_state()?;
             println!("— Normal (L0) —");
@@ -502,4 +579,136 @@ fn _probe_interfaces() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Parse "ctrl+shift+a" into (HID modifier bits, HID usage).
+fn parse_key_combo(combo: &str, swiss: bool) -> Result<(u8, u8)> {
+    let mut mods = 0u8;
+    let mut usage = None;
+    for part in combo.split('+').map(|p| p.trim().to_ascii_lowercase()) {
+        match part.as_str() {
+            "ctrl" | "control" | "strg" => mods |= 0x01,
+            "shift" => mods |= 0x02,
+            "alt" => mods |= 0x04,
+            "super" | "win" | "meta" | "cmd" => mods |= 0x08,
+            // Right Alt = AltGr on European layouts.
+            "altgr" | "ralt" => mods |= 0x40,
+            "" => bail!("empty key in {combo:?}"),
+            k => {
+                if usage.is_some() {
+                    bail!("only one non-modifier key allowed in {combo:?}");
+                }
+                let u = if swiss { swiss_usage(k) } else { None }.or_else(|| hid_usage(k));
+                usage = Some(u.with_context(|| format!("unknown key {k:?}"))?);
+            }
+        }
+    }
+    match usage {
+        Some(u) => Ok((mods, u)),
+        // Bare modifier as the key itself (e.g. "shift").
+        None if mods != 0 => {
+            let bit = mods.trailing_zeros() as u8;
+            Ok((0, 0xE0 + bit))
+        }
+        None => bail!("no key in {combo:?}"),
+    }
+}
+
+/// Swiss German (QWERTZ) characters → physical key position (HID usage).
+fn swiss_usage(k: &str) -> Option<u8> {
+    Some(match k {
+        "z" => 0x1C,
+        "y" => 0x1D,
+        "'" | "apostrophe" => 0x2D,
+        "^" | "caret" | "circumflex" => 0x2E,
+        "ü" | "ue" => 0x2F,
+        "¨" | "umlaut" | "diaeresis" => 0x30,
+        "$" | "dollar" => 0x32,
+        "ö" | "oe" => 0x33,
+        "ä" | "ae" => 0x34,
+        "§" | "section" => 0x35,
+        "-" | "minus" => 0x38,
+        "<" | "less" => 0x64,
+        _ => return None,
+    })
+}
+
+fn hid_usage(k: &str) -> Option<u8> {
+    let b = k.as_bytes();
+    if b.len() == 1 {
+        let c = b[0];
+        return match c {
+            b'a'..=b'z' => Some(0x04 + (c - b'a')),
+            b'1'..=b'9' => Some(0x1E + (c - b'1')),
+            b'0' => Some(0x27),
+            b'-' => Some(0x2D),
+            b'=' => Some(0x2E),
+            b'[' => Some(0x2F),
+            b']' => Some(0x30),
+            b'\\' => Some(0x31),
+            b';' => Some(0x33),
+            b'\'' => Some(0x34),
+            b'`' => Some(0x35),
+            b',' => Some(0x36),
+            b'.' => Some(0x37),
+            b'/' => Some(0x38),
+            _ => None,
+        };
+    }
+    if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+        return match n {
+            1..=12 => Some(0x3A + n - 1),
+            13..=24 => Some(0x68 + n - 13),
+            _ => None,
+        };
+    }
+    Some(match k {
+        "enter" | "return" => 0x28,
+        "esc" | "escape" => 0x29,
+        "backspace" => 0x2A,
+        "tab" => 0x2B,
+        "space" => 0x2C,
+        "minus" => 0x2D,
+        "equal" => 0x2E,
+        "comma" => 0x36,
+        "period" | "dot" => 0x37,
+        "slash" => 0x38,
+        "capslock" => 0x39,
+        "print" | "printscreen" => 0x46,
+        "scrolllock" => 0x47,
+        "pause" => 0x48,
+        "insert" => 0x49,
+        "home" => 0x4A,
+        "pageup" => 0x4B,
+        "delete" | "del" => 0x4C,
+        "end" => 0x4D,
+        "pagedown" => 0x4E,
+        "right" => 0x4F,
+        "left" => 0x50,
+        "down" => 0x51,
+        "up" => 0x52,
+        "menu" => 0x65,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::parse_key_combo;
+
+    #[test]
+    fn combos() {
+        assert_eq!(parse_key_combo("ctrl+c", false).unwrap(), (0x01, 0x06));
+        assert_eq!(parse_key_combo("Ctrl+Shift+Esc", false).unwrap(), (0x03, 0x29));
+        assert_eq!(parse_key_combo("super+tab", false).unwrap(), (0x08, 0x2B));
+        assert_eq!(parse_key_combo("f13", false).unwrap(), (0, 0x68));
+        assert_eq!(parse_key_combo("f5", false).unwrap(), (0, 0x3E));
+        assert_eq!(parse_key_combo("shift", false).unwrap(), (0, 0xE1));
+        assert!(parse_key_combo("ctrl+a+b", false).is_err());
+        // Swiss layout: ^ is the 12th key of the number row, Z and Y swap.
+        assert_eq!(parse_key_combo("^", true).unwrap(), (0, 0x2E));
+        assert_eq!(parse_key_combo("ctrl+z", true).unwrap(), (0x01, 0x1C));
+        assert_eq!(parse_key_combo("ö", true).unwrap(), (0, 0x33));
+        assert_eq!(parse_key_combo("altgr+2", true).unwrap(), (0x40, 0x1F));
+    }
 }

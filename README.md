@@ -1,6 +1,6 @@
 # Synapsex
 
-**Razer Synapse for Linux** — unofficial GTK4/libadwaita control app for the [Razer Basilisk V4 Pro](https://www.razer.com/).
+**Razer Synapse for Linux** — unofficial GTK4/libadwaita control app for the [Razer Basilisk V4 Pro](https://www.razer.com/) and Basilisk V4 HyperSpeed.
 
 The trailing **x** nods to Tux. Settings are written into the mouse’s onboard memory and keep working with the app closed.
 
@@ -30,6 +30,21 @@ The trailing **x** nods to Tux. Settings are written into the mouse’s onboard 
 | USB cable | `1532:00E2` | Yes |
 | HyperSpeed 2.4 GHz dongle | `1532:00E3` | Yes |
 | Bluetooth | `1532:00E4` | No — Razer does not expose vendor HID reports over BT |
+
+### Basilisk V4 HyperSpeed (RZ01-0568)
+
+| Connection | USB IDs | Supported |
+|---|---|---|
+| USB cable | `1532:00EB` | Yes |
+| HyperSpeed 2.4 GHz dongle | `1532:00EA` | Yes |
+| Bluetooth | `1532:00EC` | No |
+
+Differences to the V4 Pro, taken from the OpenRazer PR #2959 and OpenSnek captures:
+33,000 DPI maximum, a single underglow lighting zone (no Reactive effect), polling
+125/250/500/1000 Hz over cable and 125/500/1000 Hz over the receiver, no
+Smart-Reel / scroll-acceleration commands, and 12 remappable controls (thumb paddle,
+three side buttons, underside button, tilt, wheel). Profile create/delete has not been
+verified on this model.
 
 Configure the mouse over the cable or the HyperSpeed dongle. Bluetooth stays a connection, not a configuration channel.
 

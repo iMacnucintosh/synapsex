@@ -126,18 +126,27 @@ pub fn parse_effect_body(body: &[u8]) -> Option<(LightingEffect, Option<Rgb>)> {
 }
 
 pub fn set_zone_effect(zone: LightingZone, effect: LightingEffect, color: Rgb) -> RazerReport {
+    set_led_effect(zone.as_u8(), effect, color)
+}
+
+/// Effect write addressed to a raw LED id (some receivers write on a different id).
+pub fn set_led_effect(led: u8, effect: LightingEffect, color: Rgb) -> RazerReport {
     let mut r = RazerReport::new(0x0f, 0x02, 0x0c);
     r.arguments[0] = VARSTORE;
-    r.arguments[1] = zone.as_u8();
+    r.arguments[1] = led;
     let body = effect_body(effect, color);
     r.arguments[2..12].copy_from_slice(&body);
     r
 }
 
 pub fn get_zone_effect(zone: LightingZone) -> RazerReport {
+    get_led_effect(zone.as_u8())
+}
+
+pub fn get_led_effect(led: u8) -> RazerReport {
     let mut r = RazerReport::new(0x0f, 0x82, 0x0c);
     r.arguments[0] = VARSTORE;
-    r.arguments[1] = zone.as_u8();
+    r.arguments[1] = led;
     r
 }
 

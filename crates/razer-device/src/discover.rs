@@ -62,7 +62,8 @@ fn interface_number(hidraw_sys: &Path) -> Option<u8> {
 
 /// Enumerate Razer Basilisk V4 Pro hidraw nodes on the system.
 pub fn list_devices() -> Vec<FoundDevice> {
-    let mut by_pid: std::collections::BTreeMap<u16, FoundDevice> = std::collections::BTreeMap::new();
+    let mut by_pid: std::collections::BTreeMap<u16, FoundDevice> =
+        std::collections::BTreeMap::new();
     let Ok(entries) = fs::read_dir("/sys/class/hidraw") else {
         return Vec::new();
     };
@@ -110,15 +111,56 @@ pub fn list_devices() -> Vec<FoundDevice> {
 pub fn open_control(found: &FoundDevice) -> Result<HidDevice, HidError> {
     let mut last_err = HidError::NoControlInterface(found.pid);
     let mut ordered = found.interfaces.clone();
-    ordered.sort_by_key(|i| if i.interface == 0 { 0 } else { 1 + i.interface as u16 });
+    ordered.sort_by_key(|i| {
+        if i.interface == 0 {
+            0
+        } else {
+            1 + i.interface as u16
+        }
+    });
 
-    for iface in ordered {
-        match HidDevice::open(&iface.path, found.pid, iface.interface) {
-            Ok(dev) => return Ok(dev),
-            Err(e) => last_err = e,
+    let debug = std::env::var_os("SYNAPSEX_DEBUG").is_some();
+    // Take the first interface where the firmware really answers; keep the first one
+    // that merely accepted the report as a fallback (old behaviour).
+    let mut fallback: Option<HidDevice> = None;
+    // Pass 1: one quick probe per interface (dead interfaces never answer, so don't
+    // wait on them). Pass 2: retry patiently, for a mouse that is still waking up.
+    for (pass, retries) in [(1, 0usize), (2, 4)] {
+        if pass == 2 && fallback.is_none() {
+            break;
+        }
+        for iface in &ordered {
+            match HidDevice::open_with_retries(&iface.path, found.pid, iface.interface, retries) {
+                Ok(dev) => {
+                    if debug {
+                        eprintln!(
+                            "synapsex: pass {pass} {} (interface {}) answered={}",
+                            iface.path.display(),
+                            iface.interface,
+                            dev.answered
+                        );
+                    }
+                    if dev.answered {
+                        return Ok(dev);
+                    }
+                    if fallback.is_none() || pass == 2 {
+                        fallback.get_or_insert(dev);
+                    }
+                }
+                Err(e) => {
+                    if debug {
+                        eprintln!(
+                            "synapsex: {} (interface {}) failed: {e}",
+                            iface.path.display(),
+                            iface.interface
+                        );
+                    }
+                    last_err = e;
+                }
+            }
         }
     }
-    Err(last_err)
+    fallback.ok_or(last_err)
 }
 
 /// Discover and open the first supported Basilisk V4 Pro.

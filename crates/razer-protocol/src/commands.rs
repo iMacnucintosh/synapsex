@@ -1,4 +1,4 @@
-use crate::devices::{self, Connection};
+use crate::devices::{self, PollProtocol};
 use crate::lighting::VARSTORE;
 use crate::report::RazerReport;
 
@@ -54,6 +54,14 @@ pub fn set_dpi(x: u16, y: u16) -> RazerReport {
     r.arguments[3] = (dy >> 8) as u8;
     r.arguments[4] = (dy & 0xff) as u8;
     r
+}
+
+/// Clamp a DPI value to what `pid`'s sensor accepts.
+pub fn clamp_dpi(pid: u16, dpi: u16) -> u16 {
+    let max = devices::info(pid)
+        .map(|i| i.max_dpi_u16())
+        .unwrap_or(DPI_CEILING);
+    dpi.clamp(100, max.min(DPI_CEILING))
 }
 
 pub fn get_dpi() -> RazerReport {
@@ -194,27 +202,60 @@ pub fn set_polling_rate2(hz: u32, argument: u8) -> RazerReport {
     r
 }
 
+/// Slot-scoped polling (`00/8E` get, `00/0E` set), V4 HyperSpeed receiver.
+/// Arguments are `[slot, code]` with the legacy codes (1=1000, 2=500, 8=125 Hz).
+pub fn get_polling_rate_slot(slot: u8) -> RazerReport {
+    let mut r = RazerReport::new(0x00, 0x8e, 0x02);
+    r.arguments[0] = slot;
+    r
+}
+
+pub fn parse_polling_rate_slot(resp: &RazerReport) -> u32 {
+    if resp.command_class != 0x00 || resp.command_id != 0x8e {
+        return 0;
+    }
+    match resp.arguments[1] {
+        0x01 => 1000,
+        0x02 => 500,
+        0x08 => 125,
+        _ => 0,
+    }
+}
+
+pub fn set_polling_rate_slot(slot: u8, hz: u32) -> RazerReport {
+    let mut r = RazerReport::new(0x00, 0x0e, 0x02);
+    r.arguments[0] = slot;
+    r.arguments[1] = match hz {
+        1000 => 0x01,
+        500 => 0x02,
+        125 => 0x08,
+        _ => 0x01,
+    };
+    r
+}
+
 pub fn set_polling_rate_reports(hz: u32, pid: u16) -> Vec<RazerReport> {
+    set_polling_rate_reports_for_slot(hz, pid, 1)
+}
+
+pub fn set_polling_rate_reports_for_slot(hz: u32, pid: u16, slot: u8) -> Vec<RazerReport> {
     let Some(info) = devices::info(pid) else {
         return vec![set_polling_rate(hz)];
     };
-    if !info.uses_polling_rate2 {
-        return vec![set_polling_rate(hz)];
-    }
-    if info.connection == Connection::WirelessDongle {
-        vec![
-            set_polling_rate2(hz, 0x00),
-            set_polling_rate2(hz, 0x01),
-        ]
-    } else {
-        vec![set_polling_rate2(hz, 0x00)]
+    match info.poll_protocol {
+        PollProtocol::Legacy => vec![set_polling_rate(hz)],
+        PollProtocol::SlotScoped => vec![set_polling_rate_slot(slot, hz)],
+        PollProtocol::Rate2 if info.poll_write_receiver_too => {
+            vec![set_polling_rate2(hz, 0x00), set_polling_rate2(hz, 0x01)]
+        }
+        PollProtocol::Rate2 => vec![set_polling_rate2(hz, 0x00)],
     }
 }
 
 pub fn supported_polling_rates(pid: u16) -> Vec<u32> {
     match devices::info(pid) {
-        Some(i) if i.uses_polling_rate2 => POLLING_RATE2.iter().map(|(hz, _)| *hz).collect(),
-        _ => vec![125, 500, 1000],
+        Some(i) => i.poll_rates.to_vec(),
+        None => vec![125, 500, 1000],
     }
 }
 
@@ -223,7 +264,26 @@ pub fn get_low_battery_threshold() -> RazerReport {
 }
 
 pub fn set_low_battery_threshold(percent: u8) -> RazerReport {
-    let mut r = RazerReport::new(0x07, 0x02, 0x01);
+    set_low_battery_threshold_cmd(percent, 0x02)
+}
+
+/// Device-specific variant (V4 Pro `07/82`+`07/02`, V4 HyperSpeed `07/81`+`07/01`).
+pub fn get_low_battery_threshold_for(pid: u16) -> RazerReport {
+    let get = devices::info(pid)
+        .map(|i| i.low_battery_cmd.0)
+        .unwrap_or(0x82);
+    RazerReport::new(0x07, get, 0x01)
+}
+
+pub fn set_low_battery_threshold_for(pid: u16, percent: u8) -> RazerReport {
+    let set = devices::info(pid)
+        .map(|i| i.low_battery_cmd.1)
+        .unwrap_or(0x02);
+    set_low_battery_threshold_cmd(percent, set)
+}
+
+fn set_low_battery_threshold_cmd(percent: u8, command_id: u8) -> RazerReport {
+    let mut r = RazerReport::new(0x07, command_id, 0x01);
     r.arguments[0] = (f64::from(percent.min(100)) * 255.0 / 100.0).round() as u8;
     r
 }

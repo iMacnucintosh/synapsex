@@ -120,6 +120,16 @@ impl DeviceSession {
         self.hid.send(report)
     }
 
+    /// USB product id of the opened device.
+    pub fn pid(&self) -> u16 {
+        self.found.pid
+    }
+
+    /// Static capabilities of the opened device.
+    pub fn device_info(&self) -> &'static devices::DeviceInfo {
+        self.found.info
+    }
+
     fn send_slotted(&self, report: RazerReport) -> Result<RazerReport, HidError> {
         self.send_to_slot(self.active_slot, report)
     }
@@ -200,12 +210,25 @@ impl DeviceSession {
     }
 
     pub fn list_existing_slots(&self) -> Result<Vec<u8>, HidError> {
-        let resp = self.hid.send(onboard::list_slots())?;
-        Ok(onboard::parse_slots(&resp).unwrap_or_else(|| vec![1]))
+        // Not every model answers the slot inventory; fall back to profile 1.
+        match self.hid.send(onboard::list_slots()) {
+            Ok(resp) => Ok(onboard::parse_slots(&resp).unwrap_or_else(|| vec![1])),
+            Err(HidError::Io(e)) => Err(HidError::Io(e)),
+            Err(_) => Ok(vec![1]),
+        }
     }
 
     /// Read one onboard profile’s settings from the mouse without activating it.
     pub fn read_slot_profile(&self, slot: u8) -> Result<SlotProfile, HidError> {
+        self.read_slot_profile_opts(slot, true)
+    }
+
+    /// `with_buttons = false` skips the 24 button-table reads (≈1 s over HyperSpeed).
+    pub fn read_slot_profile_opts(
+        &self,
+        slot: u8,
+        with_buttons: bool,
+    ) -> Result<SlotProfile, HidError> {
         let info = self.found.info;
         let cfg = AppConfig::load();
         let count_from_one = info.dpi_stages_count_from_one;
@@ -268,36 +291,40 @@ impl DeviceSession {
             }
         }
 
-        let smart_reel = self
-            .send_to_slot(slot, commands::get_scroll_smart_reel())
-            .map(|r| commands::parse_flag(&r))
-            .unwrap_or(false);
-        let scroll_accel = self
-            .send_to_slot(slot, commands::get_scroll_acceleration())
-            .map(|r| commands::parse_flag(&r))
-            .unwrap_or(false);
-        let smart_reel_level = self
-            .send_to_slot(slot, commands::get_smart_reel_sensitivity())
-            .map(|r| commands::parse_level(&r))
-            .unwrap_or(0);
-        let scroll_accel_level = self
-            .send_to_slot(slot, commands::get_scroll_acceleration_level())
-            .map(|r| commands::parse_level(&r))
-            .unwrap_or(0);
-        let wheel_mode = self
-            .send_to_slot(slot, commands::get_wheel_mode())
-            .map(|r| r.arguments[1])
-            .unwrap_or(0);
+        // Devices without wheel commands (V4 HyperSpeed) reject these with 0x05.
+        let (smart_reel, scroll_accel, smart_reel_level, scroll_accel_level, wheel_mode) =
+            if info.has_wheel_controls {
+                (
+                    self.send_to_slot(slot, commands::get_scroll_smart_reel())
+                        .map(|r| commands::parse_flag(&r))
+                        .unwrap_or(false),
+                    self.send_to_slot(slot, commands::get_scroll_acceleration())
+                        .map(|r| commands::parse_flag(&r))
+                        .unwrap_or(false),
+                    self.send_to_slot(slot, commands::get_smart_reel_sensitivity())
+                        .map(|r| commands::parse_level(&r))
+                        .unwrap_or(0),
+                    self.send_to_slot(slot, commands::get_scroll_acceleration_level())
+                        .map(|r| commands::parse_level(&r))
+                        .unwrap_or(0),
+                    self.send_to_slot(slot, commands::get_wheel_mode())
+                        .map(|r| r.arguments[1])
+                        .unwrap_or(0),
+                )
+            } else {
+                (false, false, 0, 0, 0)
+            };
 
         let mut zones = Vec::new();
         for &zone in info.lighting_zones {
+            let leds = info.zone_leds(zone);
             let (effect, color) = self
-                .send_to_slot(slot, lighting::get_zone_effect(zone))
+                .send_to_slot(slot, lighting::get_led_effect(leds.effect_read))
                 .ok()
                 .and_then(|r| lighting::parse_zone_effect(&r))
                 .unwrap_or((LightingEffect::Off, None));
             let brightness = self
-                .send_to_slot(slot, lighting::get_brightness(zone.as_u8()))
+                .send_to_slot(slot, lighting::get_brightness(leds.brightness_read))
                 .map(|r| lighting::brightness_percent(r.arguments[2]))
                 .unwrap_or(0);
             zones.push(ZoneState {
@@ -308,8 +335,14 @@ impl DeviceSession {
             });
         }
 
-        let buttons = self.read_buttons_layer(slot, onboard::LAYER_NORMAL)?;
-        let hypershift_buttons = self.read_buttons_layer(slot, onboard::LAYER_HYPERSHIFT)?;
+        let (buttons, hypershift_buttons) = if with_buttons {
+            (
+                self.read_buttons_layer(slot, onboard::LAYER_NORMAL)?,
+                self.read_buttons_layer(slot, onboard::LAYER_HYPERSHIFT)?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Ok(SlotProfile {
             slot,
@@ -332,15 +365,15 @@ impl DeviceSession {
 
     fn read_buttons_layer(&self, slot: u8, layer: u8) -> Result<Vec<ButtonState>, HidError> {
         let mut buttons = Vec::new();
-        for ctrl in onboard::basilisk_v4_pro_buttons() {
-            let block = self.read_button_block(slot, ctrl.table_id, layer).unwrap_or(
-                if layer == onboard::LAYER_NORMAL {
+        for ctrl in onboard::buttons_for(self.found.pid) {
+            let block = self
+                .read_button_block(slot, ctrl.table_id, layer)
+                .unwrap_or(if layer == onboard::LAYER_NORMAL {
                     ctrl.factory
                 } else {
                     // Prefer Disabled over inventing a HyperShift bind when reads fail.
                     [0x00, 0x01, 0x00, 0, 0, 0, 0]
-                },
-            );
+                });
             let label = onboard::describe_block(&block);
             buttons.push(ButtonState {
                 name: ctrl.name,
@@ -403,6 +436,15 @@ impl DeviceSession {
 
     /// Read active slot fully; other slots from cache or lightweight stubs.
     pub fn read_state(&mut self) -> Result<MouseState, HidError> {
+        self.read_state_opts(true)
+    }
+
+    /// Everything except the button tables — for quick CLI queries.
+    pub fn read_state_summary(&mut self) -> Result<MouseState, HidError> {
+        self.read_state_opts(false)
+    }
+
+    fn read_state_opts(&mut self, with_buttons: bool) -> Result<MouseState, HidError> {
         self.refresh_slot_and_serial()?;
         let cfg = AppConfig::load();
         let info = self.found.info;
@@ -435,15 +477,17 @@ impl DeviceSession {
 
         let low_battery_percent = self
             .hid
-            .send(commands::get_low_battery_threshold())
+            .send(commands::get_low_battery_threshold_for(self.found.pid))
             .map(|r| commands::parse_low_battery_threshold(&r))
             .unwrap_or(0);
 
         let slots = self.list_existing_slots()?;
         let active_slot = self.active_slot;
         // Only the active profile hits the wire for buttons/DPI/lights.
-        let active = self.read_slot_profile(active_slot)?;
-        self.profile_cache.insert(active_slot, active.clone());
+        let active = self.read_slot_profile_opts(active_slot, with_buttons)?;
+        if with_buttons {
+            self.profile_cache.insert(active_slot, active.clone());
+        }
 
         let mut profiles = Vec::with_capacity(slots.len());
         for slot in &slots {
@@ -462,7 +506,7 @@ impl DeviceSession {
         }
 
         // After onboard traffic the dongle often returns stale DPI frames; read last with retries.
-        let smart_dimming = self.read_smart_dimming();
+        let smart_dimming = info.has_smart_dimming && self.read_smart_dimming();
 
         let connection = match info.connection {
             devices::Connection::Wired => "Wired",
@@ -503,22 +547,22 @@ impl DeviceSession {
     }
 
     fn write_dpi_xy(&self, x: u16, y: u16) -> Result<(), HidError> {
+        let pid = self.found.pid;
+        let (x, y) = (commands::clamp_dpi(pid, x), commands::clamp_dpi(pid, y));
         self.send_slotted(commands::set_dpi(x, y))?;
         Ok(())
     }
 
     /// Set live sensor DPI. If `x` matches an onboard stage, that stage is marked active.
     pub fn set_dpi(&mut self, x: u16, y: u16) -> Result<(), HidError> {
+        let x = commands::clamp_dpi(self.found.pid, x);
+        let y = commands::clamp_dpi(self.found.pid, y);
         self.write_dpi_xy(x, y)?;
         if let Ok(resp) = self.send_slotted(commands::get_dpi_stages()) {
             let count_from_one = self.found.info.dpi_stages_count_from_one;
             let stages = commands::parse_dpi_stages(&resp);
             if let Some(idx) = stages.iter().position(|&s| s == x) {
-                self.send_slotted(commands::set_dpi_stages(
-                    &stages,
-                    idx,
-                    count_from_one,
-                ))?;
+                self.send_slotted(commands::set_dpi_stages(&stages, idx, count_from_one))?;
             }
         }
         self.invalidate_profile_cache(Some(self.active_slot));
@@ -531,6 +575,12 @@ impl DeviceSession {
             return Ok(());
         }
         let count_from_one = self.found.info.dpi_stages_count_from_one;
+        let pid = self.found.pid;
+        let stages: Vec<u16> = stages
+            .iter()
+            .map(|&d| commands::clamp_dpi(pid, d))
+            .collect();
+        let stages = stages.as_slice();
         let active = active.min(stages.len() - 1);
         self.send_slotted(commands::set_dpi_stages(stages, active, count_from_one))?;
         // Stages alone are the cycle list; Synapse also pushes XY so the sensor matches now.
@@ -546,16 +596,22 @@ impl DeviceSession {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            let hz = if info.uses_polling_rate2 {
-                self.hid
+            let hz = match info.poll_protocol {
+                devices::PollProtocol::Rate2 => self
+                    .hid
                     .send(commands::get_polling_rate2())
                     .map(|r| commands::parse_polling_rate2(&r))
-                    .unwrap_or(0)
-            } else {
-                self.hid
+                    .unwrap_or(0),
+                devices::PollProtocol::SlotScoped => self
+                    .hid
+                    .send(commands::get_polling_rate_slot(self.active_slot))
+                    .map(|r| commands::parse_polling_rate_slot(&r))
+                    .unwrap_or(0),
+                devices::PollProtocol::Legacy => self
+                    .hid
                     .send(commands::get_polling_rate())
                     .map(|r| commands::parse_polling_rate(&r))
-                    .unwrap_or(0)
+                    .unwrap_or(0),
             };
             if hz != 0 {
                 return hz;
@@ -581,7 +637,15 @@ impl DeviceSession {
     }
 
     pub fn set_poll(&self, hz: u32) -> Result<(), HidError> {
-        let reports = commands::set_polling_rate_reports(hz, self.found.pid);
+        // Snap to the nearest rate this device actually supports.
+        let rates = self.found.info.poll_rates;
+        let hz = rates
+            .iter()
+            .copied()
+            .min_by_key(|&r| r.abs_diff(hz))
+            .unwrap_or(hz);
+        let reports =
+            commands::set_polling_rate_reports_for_slot(hz, self.found.pid, self.active_slot);
         for (i, report) in reports.into_iter().enumerate() {
             if i > 0 {
                 // Dongle needs a beat between mouse (0x00) and receiver (0x01) writes.
@@ -601,9 +665,14 @@ impl DeviceSession {
         color: Rgb,
         brightness_pct: u8,
     ) -> Result<(), HidError> {
-        self.send_slotted(lighting::set_zone_effect(zone, effect, color))?;
+        if !self.found.info.lighting_zones.contains(&zone) {
+            // e.g. Logo / Wheel on the V4 HyperSpeed, which only has underglow.
+            return Ok(());
+        }
+        let leds = self.found.info.zone_leds(zone);
+        self.send_slotted(lighting::set_led_effect(leds.effect_write, effect, color))?;
         self.send_slotted(lighting::set_brightness(
-            zone.as_u8(),
+            leds.brightness_write,
             lighting::brightness_raw(brightness_pct),
         ))?;
         self.invalidate_profile_cache(Some(self.active_slot));
@@ -628,14 +697,19 @@ impl DeviceSession {
     }
 
     pub fn set_low_battery(&self, percent: u8) -> Result<(), HidError> {
-        self.hid
-            .send(commands::set_low_battery_threshold(percent))?;
+        self.hid.send(commands::set_low_battery_threshold_for(
+            self.found.pid,
+            percent,
+        ))?;
         Ok(())
     }
 
     /// Write Smart Dimming into **every** onboard profile. The firmware stores this
     /// flag per slot (`args[0]=slot`); a volatile-only write is restored on profile switch.
     pub fn set_smart_dimming(&self, on: bool) -> Result<(), HidError> {
+        if !self.found.info.has_smart_dimming {
+            return Ok(());
+        }
         let slots = self.list_existing_slots()?;
         for (i, slot) in slots.iter().copied().enumerate() {
             if i > 0 {
@@ -647,30 +721,45 @@ impl DeviceSession {
     }
 
     pub fn set_smart_reel(&mut self, on: bool) -> Result<(), HidError> {
+        if !self.found.info.has_wheel_controls {
+            return Ok(());
+        }
         self.send_slotted(commands::set_scroll_smart_reel(on))?;
         self.invalidate_profile_cache(Some(self.active_slot));
         Ok(())
     }
 
     pub fn set_scroll_accel(&mut self, on: bool) -> Result<(), HidError> {
+        if !self.found.info.has_wheel_controls {
+            return Ok(());
+        }
         self.send_slotted(commands::set_scroll_acceleration(on))?;
         self.invalidate_profile_cache(Some(self.active_slot));
         Ok(())
     }
 
     pub fn set_smart_reel_level(&mut self, level: u8) -> Result<(), HidError> {
+        if !self.found.info.has_wheel_controls {
+            return Ok(());
+        }
         self.send_slotted(commands::set_smart_reel_sensitivity(level))?;
         self.invalidate_profile_cache(Some(self.active_slot));
         Ok(())
     }
 
     pub fn set_scroll_accel_level(&mut self, level: u8) -> Result<(), HidError> {
+        if !self.found.info.has_wheel_controls {
+            return Ok(());
+        }
         self.send_slotted(commands::set_scroll_acceleration_level(level))?;
         self.invalidate_profile_cache(Some(self.active_slot));
         Ok(())
     }
 
     pub fn set_wheel_mode(&mut self, mode: u8) -> Result<(), HidError> {
+        if !self.found.info.has_wheel_controls {
+            return Ok(());
+        }
         self.send_slotted(commands::set_wheel_mode(mode))?;
         self.invalidate_profile_cache(Some(self.active_slot));
         Ok(())
@@ -705,7 +794,7 @@ impl DeviceSession {
         if slot != prev {
             self.activate_slot(slot)?;
         }
-        for report in onboard::factory_settings_reports() {
+        for report in onboard::factory_settings_reports_for(self.found.pid) {
             self.send_slotted(report)?;
         }
         self.invalidate_profile_cache(Some(slot));
@@ -728,8 +817,7 @@ impl DeviceSession {
                 if let Some(got) = commands::parse_button_function(&resp, table_id, layer) {
                     // Prefer an exact match. For HyperShift, also require the device echoed
                     // layer 1 so we don't treat an unset L1 (which mirrors L0) as success.
-                    let layer_ok = resp.arguments[2] == layer
-                        || layer == onboard::LAYER_NORMAL;
+                    let layer_ok = resp.arguments[2] == layer || layer == onboard::LAYER_NORMAL;
                     if layer_ok && (got == block || onboard::blocks_equivalent(&got, &block)) {
                         self.invalidate_profile_cache(Some(self.active_slot));
                         return Ok(());

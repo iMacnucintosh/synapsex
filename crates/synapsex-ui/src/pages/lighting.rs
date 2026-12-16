@@ -28,6 +28,25 @@ const ZONES: [LightingZone; 3] = [
     LightingZone::Underglow,
 ];
 
+fn effect_label(effect: LightingEffect) -> &'static str {
+    match effect {
+        LightingEffect::Static => i18n::effect_static(),
+        LightingEffect::Breathing => i18n::effect_breathing(),
+        LightingEffect::Spectrum => i18n::effect_spectrum(),
+        LightingEffect::Reactive => i18n::effect_reactive(),
+        LightingEffect::Wave => i18n::effect_wave(),
+        LightingEffect::Off => i18n::effect_off(),
+    }
+}
+
+fn zone_title(zone: LightingZone) -> &'static str {
+    match zone {
+        LightingZone::Logo => i18n::zone_logo(),
+        LightingZone::ScrollWheel => i18n::zone_wheel(),
+        LightingZone::Underglow => i18n::zone_underglow(),
+    }
+}
+
 pub struct LightingPage {
     pub widget: adw::PreferencesPage,
     color: RefCell<gdk::RGBA>,
@@ -35,6 +54,12 @@ pub struct LightingPage {
     hex: gtk::Label,
     brightness: gtk::Scale,
     smart_dimming: adw::SwitchRow,
+    dimming_group: adw::PreferencesGroup,
+    zone_combo: adw::ComboRow,
+    effect_combo: adw::ComboRow,
+    /// Zones / effects of the connected device, in combo order (zone index 0 = All).
+    zones: RefCell<Vec<LightingZone>>,
+    effects: RefCell<Vec<LightingEffect>>,
     /// Suppresses the write handler while `apply` syncs the switch.
     syncing: Cell<bool>,
     status_group: adw::PreferencesGroup,
@@ -137,6 +162,11 @@ impl LightingPage {
             hex,
             brightness,
             smart_dimming,
+            dimming_group,
+            zone_combo: zone.clone(),
+            effect_combo: effect.clone(),
+            zones: RefCell::new(ZONES.to_vec()),
+            effects: RefCell::new(EFFECTS.to_vec()),
             syncing: Cell::new(false),
             status_group,
             status_rows: RefCell::new(Vec::new()),
@@ -175,10 +205,13 @@ impl LightingPage {
             let ctx = Rc::clone(ctx);
             let page = Rc::clone(&page);
             move |_| {
-                let effect = EFFECTS
+                let effect = page
+                    .effects
+                    .borrow()
                     .get(effect.selected() as usize)
                     .copied()
                     .unwrap_or(LightingEffect::Static);
+                let zones = page.zones.borrow().clone();
                 let rgb = color::rgb_from_rgba(&page.color.borrow());
                 let pct = page.brightness.value() as u8;
                 let zone_idx = zone.selected() as usize;
@@ -186,7 +219,8 @@ impl LightingPage {
                     if zone_idx == 0 {
                         s.set_all_zones(effect, rgb, pct)?;
                     } else {
-                        s.set_zone_lighting(ZONES[(zone_idx - 1).min(2)], effect, rgb, pct)?;
+                        let z = zones[(zone_idx - 1).min(zones.len().saturating_sub(1))];
+                        s.set_zone_lighting(z, effect, rgb, pct)?;
                     }
                     Ok(())
                 });
@@ -223,7 +257,39 @@ impl LightingPage {
         self.hex.set_label(&color::format_hex(&c));
     }
 
+    /// Show only the zones / effects / toggles the connected model supports.
+    fn configure_for_device(&self, pid: u16) {
+        let Some(info) = razer_protocol::devices::info(pid) else {
+            return;
+        };
+        if *self.zones.borrow() != info.lighting_zones {
+            *self.zones.borrow_mut() = info.lighting_zones.to_vec();
+            let mut labels = Vec::new();
+            if info.lighting_zones.len() > 1 {
+                labels.push(i18n::zone_all());
+            }
+            labels.extend(info.lighting_zones.iter().map(|&z| zone_title(z)));
+            self.zone_combo
+                .set_model(Some(&gtk::StringList::new(&labels)));
+            // With a single zone, index 0 must still mean "that zone": keep an
+            // "All" entry only when there is more than one zone.
+            self.zone_combo.set_selected(0);
+        }
+        if *self.effects.borrow() != info.lighting_effects {
+            *self.effects.borrow_mut() = info.lighting_effects.to_vec();
+            let labels: Vec<&str> = info
+                .lighting_effects
+                .iter()
+                .map(|&e| effect_label(e))
+                .collect();
+            self.effect_combo
+                .set_model(Some(&gtk::StringList::new(&labels)));
+        }
+        self.dimming_group.set_visible(info.has_smart_dimming);
+    }
+
     pub fn apply(&self, st: &MouseState) {
+        self.configure_for_device(st.pid);
         {
             let mut rows = self.status_rows.borrow_mut();
             for row in rows.drain(..) {

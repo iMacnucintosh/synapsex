@@ -907,6 +907,8 @@ pub fn button_control_name(english: &str) -> String {
             "Side Front" | "Side AI" => "Lateral delantero".into(),
             "Side Middle" | "Forward" => "Lateral medio".into(),
             "Side Back" | "Back" => "Lateral trasero".into(),
+            "Thumb Paddle" => "Gatillo del pulgar".into(),
+            "Underside" => "Botón inferior".into(),
             other => other.into(),
         },
     }

@@ -27,7 +27,7 @@ razer_protocol = { path = "crates/razer-protocol" }
 razer_device = { path = "crates/razer-device" }
 synapsex_i18n = { path = "crates/synapsex-i18n" }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
